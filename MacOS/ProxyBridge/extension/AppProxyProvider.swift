@@ -751,13 +751,20 @@ class AppProxyProvider: NETransparentProxyProvider {
         let flow: NEAppProxyUDPFlow
         let session: NWUDPSession
         let server: NWHostEndpoint
+        let bundleId: String
+        let processName: String?
+        let executablePath: String?
         private let lock = NSLock()
         private var done = false
 
-        init(flow: NEAppProxyUDPFlow, session: NWUDPSession, server: NWHostEndpoint) {
+        init(flow: NEAppProxyUDPFlow, session: NWUDPSession, server: NWHostEndpoint,
+             bundleId: String, processName: String?, executablePath: String?) {
             self.flow = flow
             self.session = session
             self.server = server
+            self.bundleId = bundleId
+            self.processName = processName
+            self.executablePath = executablePath
         }
 
         var isFinished: Bool {
@@ -780,18 +787,24 @@ class AppProxyProvider: NETransparentProxyProvider {
 
     private func handleDNSFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
         guard !host.isEmpty, port != 0 else { return false }
+        let metaData = flow.metaData
+        let identity = getProcessIdentity(from: metaData)
         flow.open(withLocalEndpoint: nil) { [weak self] error in
             guard let self = self else { return }
             if error != nil { return }
-            self.startDNSForwarding(flow, host: host, port: port)
+            self.startDNSForwarding(flow, host: host, port: port,
+                                    bundleId: metaData.sourceAppSigningIdentifier,
+                                    processName: identity?.name, executablePath: identity?.path)
         }
         return true
     }
 
-    private func startDNSForwarding(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) {
+    private func startDNSForwarding(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16,
+                                    bundleId: String, processName: String?, executablePath: String?) {
         let server = NWHostEndpoint(hostname: host, port: String(port))
         let session = createUDPSession(to: server, from: nil)
-        let state = DNSForwardState(flow: flow, session: session, server: server)
+        let state = DNSForwardState(flow: flow, session: session, server: server,
+                                    bundleId: bundleId, processName: processName, executablePath: executablePath)
         dnsForwardLock.lock()
         dnsForwardStates[ObjectIdentifier(flow)] = state
         dnsForwardLock.unlock()
@@ -832,14 +845,61 @@ class AppProxyProvider: NETransparentProxyProvider {
                 return
             }
             for i in 0..<min(datagrams.count, endpoints.count) {
-                state.session.writeDatagram(datagrams[i]) { [weak self] error in
-                    if let error = error {
-                        self?.log("DNS query write error: \(error.localizedDescription)", level: "ERROR")
+                let query = datagrams[i]
+                if let answer = self.fakeDNSAnswer(query, state: state) {
+                    state.flow.writeDatagrams([answer], sentBy: [endpoints[i]]) { [weak self] error in
+                        if let error = error {
+                            self?.log("DNS fake answer write error: \(error.localizedDescription)", level: "ERROR")
+                        }
+                    }
+                } else {
+                    state.session.writeDatagram(query) { [weak self] error in
+                        if let error = error {
+                            self?.log("DNS query write error: \(error.localizedDescription)", level: "ERROR")
+                        }
                     }
                 }
             }
             self.readDNSQueries(state)
         }
+    }
+
+    // A fake A record is only safe when the name would go to a proxy that does
+    // the lookup itself ("Let proxy resolve DNS (send hostname)"): the fake
+    // address has no real route to the destination. The remaining rules are
+    // the normal matcher, with the name as the domain. A DNS question has no
+    // port, so a rule with a port filter cannot be decided here.
+    private func wouldResolveThroughProxy(_ name: String, bundleId: String, processName: String?,
+                                          executablePath: String?) -> Bool {
+        for proto in [RuleProtocol.tcp, RuleProtocol.udp] {
+            guard let rule = findMatchingRule(bundleId: bundleId, processName: processName,
+                                              executablePath: executablePath, destination: "",
+                                              port: 0, connectionProtocol: proto, checkIpPort: true,
+                                              domains: [name]) else { continue }
+            if rule.action == "DIRECT" || rule.action == "BLOCK" { continue }
+            proxyLock.lock()
+            let config = storedProxyConfigs[rule.action]
+            proxyLock.unlock()
+            if let config = config, config.route.last?.sendDomain == true { return true }
+        }
+        return false
+    }
+
+    // Answer locally for a name that resolves through the proxy: an A record
+    // with its fake address, an empty NOERROR for AAAA (so the app uses the A
+    // record) and for the other record types. nil means forward the query.
+    private func fakeDNSAnswer(_ datagram: Data, state: DNSForwardState) -> Data? {
+        guard let q = DNSParser.question(datagram), q.klass == 1 else { return nil }
+        guard wouldResolveThroughProxy(q.name, bundleId: state.bundleId,
+                                       processName: state.processName,
+                                       executablePath: state.executablePath) else { return nil }
+        if q.type == 1 {
+            guard let address = FakeIPPool.shared.address(for: q.name),
+                  let ip = IPv4Address(address) else { return nil }
+            DNSMapStore.shared.record(domain: q.name, ips: [address])
+            return DNSParser.answer(datagram, ipv4: Array(ip.rawValue))
+        }
+        return DNSParser.answer(datagram, ipv4: nil)
     }
 
     private func finishDNSForward(_ state: DNSForwardState) {
@@ -1090,6 +1150,15 @@ class AppProxyProvider: NETransparentProxyProvider {
         let domains = DNSMapStore.shared.domains(forIP: destination)
         let logDest = domains.first ?? destination
 
+        // An address from FakeIPPool whose name is gone (rules changed, pool
+        // reset) cannot go anywhere: never hand a fake address to the system.
+        if FakeIPPool.shared.isFakeAddress(destination), domains.isEmpty {
+            sendLogToApp(protocol: "TCP", process: displayName, destination: destination, port: portStr, proxy: "BLOCK")
+            flow.closeReadWithError(nil)
+            flow.closeWriteWithError(nil)
+            return true
+        }
+
         // rules are always evaluated. a proxy config is only needed by a rule that
         // routes to one, BLOCK and DIRECT rules work without any (they used to be
         // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
@@ -1161,6 +1230,12 @@ class AppProxyProvider: NETransparentProxyProvider {
         let domains = known ? DNSMapStore.shared.domains(forIP: host) : []
         let logDest = known ? (domains.first ?? host) : "unknown"
         let logPort = known ? String(port) : "unknown"
+        if known, FakeIPPool.shared.isFakeAddress(host), domains.isEmpty {
+            sendLogToApp(protocol: "UDP", process: displayName, destination: host, port: logPort, proxy: "BLOCK")
+            flow.closeReadWithError(nil)
+            flow.closeWriteWithError(nil)
+            return true
+        }
         let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: host, port: port, connectionProtocol: .udp, checkIpPort: known, domains: domains)
 
         if let rule = matchedRule {
@@ -1528,18 +1603,21 @@ class AppProxyProvider: NETransparentProxyProvider {
                 let destHost = nwHost.hostname
                 let destPort = UInt16(nwHost.port) ?? 0
                 guard destPort != 0 else { continue }
+                // A fake address stands for the name it was allocated for; the
+                // SOCKS5 request has to carry the name so the proxy resolves it.
+                let socksHost = FakeIPPool.shared.name(for: destHost) ?? destHost
 
                 // log each distinct destination once, cap the set so it can't grow forever
-                if !association.loggedDestinations.contains(destHost) {
+                if !association.loggedDestinations.contains(socksHost) {
                     if association.loggedDestinations.count < 64 {
-                        association.loggedDestinations.insert(destHost)
+                        association.loggedDestinations.insert(socksHost)
                     }
-                    self.sendLogToApp(protocol: "UDP", process: association.displayName, destination: destHost, port: nwHost.port, proxy: "SOCKS5")
+                    self.sendLogToApp(protocol: "UDP", process: association.displayName, destination: socksHost, port: nwHost.port, proxy: "SOCKS5")
                 }
 
-                let key = UDPAssociation.HostPort(host: destHost, port: destPort)
+                let key = UDPAssociation.HostPort(host: socksHost, port: destPort)
                 var header = association.headerCache[key]
-                if header == nil, let built = self.socks5UDPHeader(destHost: destHost, destPort: destPort) {
+                if header == nil, let built = self.socks5UDPHeader(destHost: socksHost, destPort: destPort) {
                     if association.headerCache.count < UDPAssociation.cacheLimit { association.headerCache[key] = built }
                     header = built
                 }
@@ -1587,7 +1665,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             for datagram in datagrams {
                 if let (payload, destHost, destPort) = self.decapsulateSOCKS5UDPWithEndpoint(datagram: datagram, association: association) {
                     payloads.append(payload)
-                    endpoints.append(NWHostEndpoint(hostname: destHost, port: String(destPort)))
+                    endpoints.append(NWHostEndpoint(hostname: self.fakeReplyAddress(for: destHost), port: String(destPort)))
                 }
             }
 
@@ -1599,6 +1677,17 @@ class AppProxyProvider: NETransparentProxyProvider {
                 }
             }
         }, maxDatagrams: 32)
+    }
+
+    // The app sent the UDP datagram to a fake address. A SOCKS5 reply names the
+    // destination (often the name we put in the request) or a real address; the
+    // reply must appear to come from the fake address the app used.
+    private func fakeReplyAddress(for host: String) -> String {
+        if FakeIPPool.shared.isFakeAddress(host) { return host }
+        if let address = FakeIPPool.shared.existingAddress(for: host) { return address }
+        if let name = DNSMapStore.shared.domains(forIP: host).first,
+           let address = FakeIPPool.shared.existingAddress(for: name) { return address }
+        return host
     }
     
     // the socks5 udp request header for one destination, the payload follows it
@@ -1698,9 +1787,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         var destination = originalDestination
         // the last proxy is the one that connects to the destination, so its setting decides
         if route[route.count - 1].sendDomain,
-           IPv4Address(originalDestination) != nil || IPv6Address(originalDestination) != nil,
-           let name = DNSMapStore.shared.latestDomain(forIP: originalDestination, maxAge: AppProxyProvider.dnsNameMaxAge) {
-            destination = name
+           IPv4Address(originalDestination) != nil || IPv6Address(originalDestination) != nil {
+            // A fake address always maps back to its name; other addresses
+            // use the recent DNS answer, as before.
+            if let name = FakeIPPool.shared.name(for: originalDestination) {
+                destination = name
+            } else if let name = DNSMapStore.shared.latestDomain(forIP: originalDestination, maxAge: AppProxyProvider.dnsNameMaxAge) {
+                destination = name
+            }
         }
         let proxyEndpoint = NWHostEndpoint(hostname: route[0].host, port: String(route[0].port))
         let proxyConnection = createTCPConnection(to: proxyEndpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
@@ -2099,6 +2193,74 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
 }
 
+// "Resolve hostnames through proxy": the A-record address handed to the app
+// for a name that a proxy is going to resolve itself. 198.18.0.0/15 is the
+// RFC 2544 benchmark range, so it is never a real destination on the wire.
+// The name is what goes to the proxy (SOCKS5 domain address / CONNECT host).
+final class FakeIPPool {
+    static let shared = FakeIPPool()
+
+    private let lock = NSLock()
+    private var addressByName: [String: UInt32] = [:]
+    private var nameByAddress: [UInt32: String] = [:]
+    private var next: UInt32 = 1
+    private static let base: UInt32 = 0xC6120000   // 198.18.0.0
+    private static let limit: UInt32 = 0x1FFFE     // 198.18.0.1 - 198.19.255.254
+
+    private init() {}
+
+    // The same name keeps the same address for the life of the extension, so
+    // a second lookup cannot break a connection that is still in progress.
+    func address(for name: String) -> String? {
+        let key = name.lowercased()
+        lock.lock()
+        defer { lock.unlock() }
+        if let known = addressByName[key] { return Self.text(known) }
+        guard next <= Self.limit else { return nil }
+        let value = Self.base + next
+        next += 1
+        addressByName[key] = value
+        nameByAddress[value] = key
+        return Self.text(value)
+    }
+
+    // Only for a name that was already handed out; a lookup must never
+    // allocate an address for a name the app just invented.
+    func existingAddress(for name: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let value = addressByName[name.lowercased()] else { return nil }
+        return Self.text(value)
+    }
+
+    func name(for address: String) -> String? {
+        guard let value = Self.value(address) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return nameByAddress[value]
+    }
+
+    func isFakeAddress(_ address: String) -> Bool {
+        Self.value(address) != nil
+    }
+
+    private static func text(_ value: UInt32) -> String {
+        "\(value >> 24).\((value >> 16) & 0xff).\((value >> 8) & 0xff).\(value & 0xff)"
+    }
+
+    private static func value(_ address: String) -> UInt32? {
+        let parts = address.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for part in parts {
+            guard let octet = UInt32(part), octet <= 255 else { return nil }
+            value = value << 8 | octet
+        }
+        guard value >= base, value < base + limit + 1 else { return nil }
+        return value
+    }
+}
+
 // Minimal DNS message parser: pulls the queried name and its A/AAAA answers.
 enum DNSParser {
     static func parse(_ data: Data) -> (domain: String, ips: [String])? {
@@ -2142,6 +2304,39 @@ enum DNSParser {
         }
 
         return ips.isEmpty ? nil : (qname.lowercased(), ips)
+    }
+
+    // Reads the question of an ordinary query (QR=0, opcode QUERY, one
+    // question): its name, type, class and the offset just past the question.
+    static func question(_ data: Data) -> (name: String, type: UInt16, klass: UInt16, end: Int)? {
+        let b = [UInt8](data)
+        guard b.count >= 12, (b[2] & 0x80) == 0, (b[2] & 0x78) == 0 else { return nil }
+        guard (Int(b[4]) << 8 | Int(b[5])) == 1 else { return nil }
+        var i = 12
+        guard let name = readName(b, &i), i + 4 <= b.count else { return nil }
+        let type = UInt16(b[i]) << 8 | UInt16(b[i + 1])
+        let klass = UInt16(b[i + 2]) << 8 | UInt16(b[i + 3])
+        return (name.lowercased(), type, klass, i + 4)
+    }
+
+    // A local answer to a query: one A record when an IPv4 address is given,
+    // NOERROR with no answers (NODATA) otherwise. The question is echoed and
+    // the query's OPT record is dropped, which is valid DNS.
+    static func answer(_ query: Data, ipv4: [UInt8]?) -> Data? {
+        guard let q = question(query) else { return nil }
+        var out = [UInt8](query.prefix(q.end))
+        out[2] = (out[2] & 0x01) | 0x80   // QR=1, keep RD
+        out[3] = 0x80                     // RA=1, RCODE=NOERROR
+        out[6] = 0; out[7] = 0            // ANCOUNT
+        out[8] = 0; out[9] = 0            // NSCOUNT
+        out[10] = 0; out[11] = 0          // ARCOUNT
+        guard let address = ipv4, address.count == 4, q.type == 1 else { return Data(out) }
+        out[7] = 1
+        out.append(contentsOf: [0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01])
+        out.append(contentsOf: [0x00, 0x00, 0x00, 0x3C])   // TTL 60 seconds
+        out.append(contentsOf: [0x00, 0x04])
+        out.append(contentsOf: address)
+        return Data(out)
     }
 
     // reads a name into a string, following compression pointers
