@@ -20,7 +20,15 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    name: build (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS hosted images come from separate pools. When one is short on
+        # capacity another may still have a runner, so queue one job per label
+        # and let whichever gets a runner build.
+        runner: [macos-latest, macos-26, macos-26-intel, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       actions: read
@@ -217,7 +225,7 @@ jobs:
     - name: Upload PKG Artifact
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
-        name: ProxyBridge-macOS-Installer
+        name: ProxyBridge-macOS-Installer-${{ matrix.runner }}
         path: MacOS/ProxyBridge/output/ProxyBridge-*.pkg
         retention-days: 30
 
