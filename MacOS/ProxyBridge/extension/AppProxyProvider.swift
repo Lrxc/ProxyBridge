@@ -501,6 +501,18 @@ class AppProxyProvider: NETransparentProxyProvider {
         get { trafficLoggingLock.lock(); defer { trafficLoggingLock.unlock() }; return _trafficLoggingEnabled }
         set { trafficLoggingLock.lock(); _trafficLoggingEnabled = newValue; trafficLoggingLock.unlock() }
     }
+
+    // "Enable DNS" (per profile). on: DNS queries are forwarded and their answers
+    // are learnt here, in the transparent proxy. The system DNS Proxy
+    // (NEDNSProxyProvider) is not used any more: a VPN that redirects DNS with
+    // packet filter rules (EasyConnect) could not coexist with it - its own
+    // upstream query was intercepted again and the two bounced the query forever.
+    private var _dnsLearningEnabled = true
+    private let dnsLearningLock = NSLock()
+    private var dnsLearningEnabled: Bool {
+        get { dnsLearningLock.lock(); defer { dnsLearningLock.unlock() }; return _dnsLearningEnabled }
+        set { dnsLearningLock.lock(); _dnsLearningEnabled = newValue; dnsLearningLock.unlock() }
+    }
     
     private typealias CompiledRule = (rule: ProxyRule, matcher: ProxyRule.Matcher)
     private var rules: [CompiledRule] = []
@@ -646,6 +658,13 @@ class AppProxyProvider: NETransparentProxyProvider {
         for a in all {
             a.release()
         }
+        dnsForwardLock.lock()
+        let dnsAll = Array(dnsForwardStates.values)
+        dnsForwardStates.removeAll()
+        dnsForwardLock.unlock()
+        for state in dnsAll {
+            finishDNSForward(state)
+        }
         completionHandler()
     }
     
@@ -718,6 +737,123 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
         timer.resume()
         udpSweepTimer = timer
+    }
+
+    // Enable DNS no longer enables macOS's system DNS Proxy (NEDNSProxyProvider).
+    // It intercepted every DNS flow, including the upstream query of a VPN's own
+    // DNS service (EasyConnect's DNS module, port 52550). That query is the one
+    // the VPN's packet filter rule excludes on purpose, but the DNS Proxy took it
+    // anyway and bounced it back for ever. This provider already sees every
+    // outbound flow, so the query is forwarded here instead: same server, same
+    // bytes, and the answers are parsed for the ip -> name map. With no system
+    // DNS Proxy enabled the VPN's redirect and its exclusion work as without us.
+    private final class DNSForwardState {
+        let flow: NEAppProxyUDPFlow
+        let session: NWUDPSession
+        let server: NWHostEndpoint
+        private let lock = NSLock()
+        private var done = false
+
+        init(flow: NEAppProxyUDPFlow, session: NWUDPSession, server: NWHostEndpoint) {
+            self.flow = flow
+            self.session = session
+            self.server = server
+        }
+
+        var isFinished: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return done
+        }
+
+        // true for the one caller that gets to release this state
+        func finish() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+    private var dnsForwardStates: [ObjectIdentifier: DNSForwardState] = [:]
+    private let dnsForwardLock = NSLock()
+
+    private func handleDNSFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
+        guard !host.isEmpty, port != 0 else { return false }
+        flow.open(withLocalEndpoint: nil) { [weak self] error in
+            guard let self = self else { return }
+            if error != nil { return }
+            self.startDNSForwarding(flow, host: host, port: port)
+        }
+        return true
+    }
+
+    private func startDNSForwarding(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) {
+        let server = NWHostEndpoint(hostname: host, port: String(port))
+        let session = createUDPSession(to: server, from: nil)
+        let state = DNSForwardState(flow: flow, session: session, server: server)
+        dnsForwardLock.lock()
+        dnsForwardStates[ObjectIdentifier(flow)] = state
+        dnsForwardLock.unlock()
+
+        session.setReadHandler({ [weak self, weak state] datagrams, error in
+            guard let self = self, let state = state, !state.isFinished else { return }
+            if let error = error {
+                self.log("DNS forward error: \(error.localizedDescription)", level: "ERROR")
+                self.finishDNSForward(state)
+                return
+            }
+            guard let datagrams = datagrams, !datagrams.isEmpty else { return }
+            for datagram in datagrams {
+                if let parsed = DNSParser.parse(datagram) {
+                    DNSMapStore.shared.record(domain: parsed.domain, ips: parsed.ips)
+                }
+            }
+            state.flow.writeDatagrams(datagrams, sentBy: [state.server]) { [weak self] error in
+                if let error = error {
+                    self?.log("DNS answer write error: \(error.localizedDescription)", level: "ERROR")
+                }
+            }
+        }, maxDatagrams: 16)
+
+        readDNSQueries(state)
+    }
+
+    private func readDNSQueries(_ state: DNSForwardState) {
+        state.flow.readDatagrams { [weak self, weak state] datagrams, endpoints, error in
+            guard let self = self, let state = state, !state.isFinished else { return }
+            if let error = error {
+                self.log("DNS read error: \(error.localizedDescription)", level: "ERROR")
+                self.finishDNSForward(state)
+                return
+            }
+            guard let datagrams = datagrams, let endpoints = endpoints, !datagrams.isEmpty else {
+                self.finishDNSForward(state)
+                return
+            }
+            for i in 0..<min(datagrams.count, endpoints.count) {
+                state.session.writeDatagram(datagrams[i]) { [weak self] error in
+                    if let error = error {
+                        self?.log("DNS query write error: \(error.localizedDescription)", level: "ERROR")
+                    }
+                }
+            }
+            self.readDNSQueries(state)
+        }
+    }
+
+    private func finishDNSForward(_ state: DNSForwardState) {
+        guard state.finish() else { return }
+        dnsForwardLock.lock()
+        if dnsForwardStates[ObjectIdentifier(state.flow)] === state {
+            dnsForwardStates.removeValue(forKey: ObjectIdentifier(state.flow))
+        }
+        dnsForwardLock.unlock()
+        // the session's handler keeps this state (and the flow) alive if not cleared
+        state.session.setReadHandler({ _, _ in }, maxDatagrams: 1)
+        state.session.cancel()
+        state.flow.closeReadWithError(nil)
+        state.flow.closeWriteWithError(nil)
     }
 
     // tcp and udp proxy handshakes have no timeout of their own, so a proxy that
@@ -797,6 +933,14 @@ class AppProxyProvider: NETransparentProxyProvider {
         case "setTrafficLogging":
             if let enabled = message["enabled"] as? Bool {
                 trafficLoggingEnabled = enabled
+                let response = ["status": "ok"]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+            } else {
+                completionHandler?(nil)
+            }
+        case "setDNSLearning":
+            if let enabled = message["enabled"] as? Bool {
+                dnsLearningEnabled = enabled
                 let response = ["status": "ok"]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: response))
             } else {
@@ -900,7 +1044,9 @@ class AppProxyProvider: NETransparentProxyProvider {
         if let tcpFlow = flow as? NEAppProxyTCPFlow {
             return handleTCPFlow(tcpFlow)
         } else if let udpFlow = flow as? NEAppProxyUDPFlow {
-            return handleUDPFlow(udpFlow)
+            // macOS delivers UDP through handleNewUDPFlow(_:initialRemoteFlowEndpoint:) (UDPFlowEndpoint.swift), which
+            // has the destination. this is only the fallback
+            return handleUDPFlow(udpFlow, host: "", port: 0)
         }
         return false
     }
@@ -926,6 +1072,13 @@ class AppProxyProvider: NETransparentProxyProvider {
         } else {
             destination = String(describing: remoteEndpoint)
             portStr = "unknown"
+        }
+
+        // DNS over TCP (only the large answers use it) is not relayed here.
+        // Enable DNS is turned into DNS learning in this provider (see
+        // handleDNSFlow); a TCP query must not fall into the proxy rules.
+        if dnsLearningEnabled && portNum == 53 {
+            return false
         }
         
         let identity = getProcessIdentity(from: metaData)
@@ -978,7 +1131,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         config.route.map { "\($0.type.uppercased()) \($0.host):\($0.port)" }.joined(separator: " > ")
     }
     
-    private func handleUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
+    // host and port are the destination the flow started with: the peer of a connected socket, or the first datagram's
+    // destination of a socket that uses sendto. the rule is decided once, so a socket that later sends elsewhere keeps
+    // that decision. host is empty when macOS gave no destination, then the rule is matched on the app alone, as before
+    func handleUDPFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
         let metaData = flow.metaData
         let processPath = metaData.sourceAppSigningIdentifier
         let identity = getProcessIdentity(from: metaData)
@@ -988,6 +1144,12 @@ class AppProxyProvider: NETransparentProxyProvider {
         if processPath == "com.interceptsuite.ProxyBridge" || processPath == "com.interceptsuite.ProxyBridge.extension" {
             return false
         }
+
+        // Enable DNS: forward DNS here instead of through a system DNS Proxy.
+        // See handleDNSFlow.
+        if dnsLearningEnabled && port == 53 {
+            return handleDNSFlow(flow, host: host, port: port)
+        }
         
         // rules first: udp BLOCK and DIRECT need no proxy at all. only a rule that
         // sends udp through a proxy needs a socks5 one (http proxies can't carry udp)
@@ -995,16 +1157,20 @@ class AppProxyProvider: NETransparentProxyProvider {
         let hasAnySocks5 = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
         proxyLock.unlock()
 
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: "", port: 0, connectionProtocol: .udp, checkIpPort: false)
+        let known = !host.isEmpty && port != 0
+        let domains = known ? DNSMapStore.shared.domains(forIP: host) : []
+        let logDest = known ? (domains.first ?? host) : "unknown"
+        let logPort = known ? String(port) : "unknown"
+        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: host, port: port, connectionProtocol: .udp, checkIpPort: known, domains: domains)
 
         if let rule = matchedRule {
             let action = rule.action
             switch action {
             case "DIRECT":
-                sendLogToApp(protocol: "UDP", process: displayName, destination: "unknown", port: "unknown", proxy: "Direct")
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct")
                 return false
             case "BLOCK":
-                sendLogToApp(protocol: "UDP", process: displayName, destination: "unknown", port: "unknown", proxy: "BLOCK")
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "BLOCK")
                 // a handled flow that is never closed stays pinned in the extension
                 flow.closeReadWithError(nil)
                 flow.closeWriteWithError(nil)
@@ -1037,7 +1203,7 @@ class AppProxyProvider: NETransparentProxyProvider {
             // no rule matched. as before, only log it when udp proxying is possible
             // at all, otherwise every mDNS/NTP flow would fill the log
             if hasAnySocks5 {
-                sendLogToApp(protocol: "UDP", process: displayName, destination: "unknown", port: "unknown", proxy: "Direct (no rule)")
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct (no rule)")
             }
             return false
         }
@@ -1888,8 +2054,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         for (rule, m) in currentRules {
             guard rule.enabled else { continue }
 
-            // a loopback destination only matches rules that opt in (udp has no destination here and
-            // loopback udp is never delivered, see startProxy)
+            // a loopback destination only matches rules that opt in (loopback udp is never delivered, see startProxy)
             if checkIpPort && !rule.includeLocalhost && isLoopbackDestination { continue }
 
             if rule.ruleProtocol != .both && rule.ruleProtocol != connectionProtocol {
@@ -1898,7 +2063,7 @@ class AppProxyProvider: NETransparentProxyProvider {
 
             if m.processAll {
                 if m.hasHostFilter || m.hasPortFilter {
-                    // udp has no destination here, so a filtered wildcard can't match
+                    // no destination known, so a filtered wildcard can't match
                     if checkIpPort, m.matchesHost(ip: destination, domains: domainChars), m.matchesPort(port) {
                         return rule
                     }
@@ -1918,7 +2083,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                         return rule
                     }
                 } else {
-                    // udp matches on process alone
+                    // no destination known: matches on the process alone
                     return rule
                 }
             }
@@ -1934,4 +2099,88 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
 }
 
+// Minimal DNS message parser: pulls the queried name and its A/AAAA answers.
+enum DNSParser {
+    static func parse(_ data: Data) -> (domain: String, ips: [String])? {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return nil }
 
+        let qdCount = Int(b[4]) << 8 | Int(b[5])
+        let anCount = Int(b[6]) << 8 | Int(b[7])
+        guard qdCount >= 1 else { return nil }
+
+        var i = 12
+        guard let qname = readName(b, &i), i + 4 <= b.count else { return nil }
+        i += 4 // QTYPE + QCLASS
+
+        // skip any extra questions (rare)
+        if qdCount > 1 {
+            for _ in 1..<qdCount {
+                guard skipName(b, &i), i + 4 <= b.count else { return nil }
+                i += 4
+            }
+        }
+
+        var ips: [String] = []
+        for _ in 0..<anCount {
+            guard skipName(b, &i), i + 10 <= b.count else { break }
+            let type = Int(b[i]) << 8 | Int(b[i + 1])
+            let rdlen = Int(b[i + 8]) << 8 | Int(b[i + 9])
+            i += 10
+            guard i + rdlen <= b.count else { break }
+
+            if type == 1, rdlen == 4 {
+                ips.append("\(b[i]).\(b[i + 1]).\(b[i + 2]).\(b[i + 3])")
+            } else if type == 28, rdlen == 16 {
+                var parts: [String] = []
+                for k in stride(from: 0, to: 16, by: 2) {
+                    parts.append(String(format: "%x", Int(b[i + k]) << 8 | Int(b[i + k + 1])))
+                }
+                ips.append(parts.joined(separator: ":"))
+            }
+            i += rdlen
+        }
+
+        return ips.isEmpty ? nil : (qname.lowercased(), ips)
+    }
+
+    // reads a name into a string, following compression pointers
+    private static func readName(_ b: [UInt8], _ i: inout Int) -> String? {
+        var labels: [String] = []
+        var j = i
+        var jumped = false
+        var hops = 0
+        while j < b.count {
+            hops += 1
+            if hops > 128 { return nil }
+            let len = Int(b[j])
+            if len == 0 {
+                if !jumped { i = j + 1 }
+                break
+            }
+            if len & 0xC0 == 0xC0 {
+                guard j + 1 < b.count else { return nil }
+                if !jumped { i = j + 2 }
+                jumped = true
+                j = (len & 0x3F) << 8 | Int(b[j + 1])
+                continue
+            }
+            guard j + 1 + len <= b.count else { return nil }
+            labels.append(String(bytes: b[(j + 1)..<(j + 1 + len)], encoding: .utf8) ?? "")
+            j += 1 + len
+        }
+        return labels.joined(separator: ".")
+    }
+
+    // advances the offset past a name without decoding it
+    private static func skipName(_ b: [UInt8], _ i: inout Int) -> Bool {
+        var j = i
+        while j < b.count {
+            let len = Int(b[j])
+            if len == 0 { i = j + 1; return true }
+            if len & 0xC0 == 0xC0 { i = j + 2; return true }
+            j += 1 + len
+        }
+        return false
+    }
+}

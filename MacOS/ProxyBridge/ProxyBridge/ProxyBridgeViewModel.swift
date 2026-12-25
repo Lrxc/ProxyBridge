@@ -9,8 +9,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     @Published var activityLogs: [ActivityLog] = []
     @Published var isProxyActive = false
     @Published var isTrafficLoggingEnabled = true
-    // the system DNS proxy lets the extension learn which names belong to which addresses, which
-    // host name rules and "send hostname" need. per profile, on by default
+    // lets the extension learn which names belong to which addresses (the transparent proxy
+    // forwards DNS itself now; no system DNS Proxy), which host name rules and "send hostname"
+    // need. per profile, on by default
     @Published var isDNSEnabled = true
     // the proxy rules set to "Default" use (issue #274). per profile. nil, or an id that no longer exists,
     // means the first proxy. see DefaultProxy
@@ -205,6 +206,18 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         
+        try? session.sendProviderMessage(data) { _ in }
+    }
+
+    // Enable DNS runs inside the transparent proxy extension now (no
+    // NEDNSProxyProvider). Tell it whether DNS learning is on for this profile.
+    private func sendDNSLearningToExtension(_ enabled: Bool) {
+        guard let session = tunnelSession else { return }
+        let message: [String: Any] = [
+            "action": "setDNSLearning",
+            "enabled": enabled
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         try? session.sendProviderMessage(data) { _ in }
     }
     
@@ -614,12 +627,52 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         }
     }
 
-    // makes the system DNS proxy entry match the profile's Enable DNS setting. on: the extension sees
-    // the dns answers and can build the ip -> name map used by host name rules and "send hostname".
-    // off: the entry is switched off so macOS sends dns the normal way and another tool can use the
-    // one dns proxy slot macOS has. only our own entry is ever changed.
+    // Enable DNS is handled by the transparent proxy extension now: it forwards
+    // DNS queries itself and records the ip -> name map used by host name rules
+    // and "send hostname" (see AppProxyProvider.handleDNSFlow). The old way
+    // enabled macOS's system DNS Proxy (NEDNSProxyProvider): a VPN that redirects
+    // DNS with packet filter rules (EasyConnect) then looped, because the DNS
+    // Proxy took the VPN's own upstream query too. Make sure an older version's
+    // system DNS Proxy entry is switched off; only our own entry is ever changed.
     func applyDNSProxy() {
         guard extensionReady else { return }
+        if #available(macOS 15.0, *) {
+            applyDNSLearning()
+        } else {
+            applySystemDNSProxy()
+        }
+    }
+
+    // macOS 15 and later: the transparent proxy sees the destination of a new
+    // UDP flow, so it can forward DNS itself. No system DNS Proxy is used.
+    @available(macOS 15.0, *)
+    private func applyDNSLearning() {
+        let note = isDNSEnabled
+            ? "DNS learning is on (through the tunnel)"
+            : "DNS learning is off (Enable DNS in the Proxy menu). Host name rules and send hostname do not work."
+        DispatchQueue.main.async { self.addLog("INFO", note) }
+
+        let manager = NEDNSProxyManager.shared()
+        manager.loadFromPreferences { [weak self] loadError in
+            guard let self = self else { return }
+            let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
+            guard loadError == nil, ours, manager.isEnabled else { return }
+            manager.isEnabled = false
+            manager.saveToPreferences { error in
+                if let error = error {
+                    DispatchQueue.main.async {
+                        self.addLog("ERROR", "Could not switch the old DNS proxy off: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+
+        sendDNSLearningToExtension(isDNSEnabled)
+    }
+
+    // macOS 14 and older: the UDP flow endpoint API that DNS learning needs is
+    // not available (macOS 15+), so keep this release's system DNS Proxy path.
+    private func applySystemDNSProxy() {
         let enable = isDNSEnabled
         let manager = NEDNSProxyManager.shared()
         manager.loadFromPreferences { [weak self] loadError in
@@ -816,6 +869,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     private func setupLogPolling(session: NETunnelProviderSession) {
         tunnelSession = session
         sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
+        sendDNSLearningToExtension(isDNSEnabled)
         updatePollingState()
     }
     

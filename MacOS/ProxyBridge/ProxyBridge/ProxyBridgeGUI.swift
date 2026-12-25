@@ -73,8 +73,8 @@ struct ProxyBridgeGUIApp: App {
                     set: { _ in viewModel.toggleLogAutoClear() }
                 ))
 
-                // saved in the profile. off: ProxyBridge does not use the system DNS proxy, so another
-                // tool can use it, and host name rules and send hostname stop working
+                // saved in the profile. off: the transparent proxy does not forward and learn DNS
+                // answers, so host name rules and send hostname stop working
                 Toggle("Enable DNS", isOn: Binding(
                     get: { viewModel.isDNSEnabled },
                     set: { _ in viewModel.toggleDNS() }
@@ -419,4 +419,3 @@ struct WindowAccessor: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
-

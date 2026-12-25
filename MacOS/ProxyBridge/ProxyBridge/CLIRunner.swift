@@ -194,9 +194,8 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
             }
             self.extensionActive = true
             CLI.say("Extension: active")
-            // the DNS entry is set up now, not after the tunnel is up. when the tunnel never starts, a DNS
-            // proxy that was meant to be off must not stay on
-            CLI.say(self.profile.dnsEnabled ? "DNS proxy: on" : "DNS proxy: off (host name rules and send hostname do not work)")
+            // an older version's system DNS Proxy entry is switched off now, not after the tunnel is up
+            CLI.say(self.profile.dnsEnabled ? "DNS learning: on" : "DNS learning: off (host name rules and send hostname do not work)")
             self.applyDNSProxy()
             self.configureTunnel()
         }
@@ -312,6 +311,8 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         guard !started, !stopping, let session = session else { return }
         started = true
 
+        // Enable DNS is handled inside the transparent proxy extension now.
+        send(["action": "setDNSLearning", "enabled": self.profile.dnsEnabled]) { _ in }
         // same messages, same order as the GUI: logging, proxies, then the rules in one step
         send(["action": "setTrafficLogging", "enabled": verbose >= 2]) { _ in
             self.send(["action": "setProxyConfigs", "configs": self.proxyMessages()]) { _ in
@@ -337,11 +338,34 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         ProxyChain.messages(profile.proxies)
     }
 
-    // the DNS provider is what makes domain rules and hostnames work, the GUI turns it on too, and
-    // the profile's Enable DNS setting decides. when the entry is already in the wanted state it is
-    // left alone, saving it again on every start is a needless system configuration change. only our
-    // own entry is ever switched off.
+    // Enable DNS is handled by the transparent proxy extension now (it forwards
+    // DNS itself and learns the ip -> name map). An older version enabled a
+    // system DNS Proxy (NEDNSProxyProvider), which looped with VPNs that redirect
+    // DNS with packet filter rules. Switch that entry off; only our own entry.
     private func applyDNSProxy() {
+        if #available(macOS 15.0, *) {
+            applyDNSLearning()
+        } else {
+            applySystemDNSProxy()
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func applyDNSLearning() {
+        let dns = NEDNSProxyManager.shared()
+        dns.loadFromPreferences { loadError in
+            let ours = dns.providerProtocol?.providerBundleIdentifier == CLI.extensionIdentifier
+            guard loadError == nil, ours, dns.isEnabled else { return }
+            dns.isEnabled = false
+            dns.saveToPreferences { error in
+                if let error = error { CLI.warn("Could not switch the old DNS proxy off: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    // macOS 14 and older: no UDP flow endpoint API, so keep the release's
+    // system DNS Proxy path.
+    private func applySystemDNSProxy() {
         let dns = NEDNSProxyManager.shared()
         let wanted = profile.dnsEnabled
         dns.loadFromPreferences { loadError in
