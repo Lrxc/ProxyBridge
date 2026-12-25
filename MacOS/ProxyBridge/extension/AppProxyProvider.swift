@@ -800,7 +800,8 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
 
     private func startDNSForwarding(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16,
-                                    bundleId: String, processName: String?, executablePath: String?) {
+                                    bundleId: String, processName: String?, executablePath: String?,
+                                    initialDatagrams: [Data] = [], initialEndpoints: [NWEndpoint] = []) {
         let server = NWHostEndpoint(hostname: host, port: String(port))
         let session = createUDPSession(to: server, from: nil)
         let state = DNSForwardState(flow: flow, session: session, server: server,
@@ -829,6 +830,9 @@ class AppProxyProvider: NETransparentProxyProvider {
             }
         }, maxDatagrams: 16)
 
+        if !initialDatagrams.isEmpty {
+            handleDNSDatagrams(state, initialDatagrams, initialEndpoints)
+        }
         readDNSQueries(state)
     }
 
@@ -844,23 +848,66 @@ class AppProxyProvider: NETransparentProxyProvider {
                 self.finishDNSForward(state)
                 return
             }
-            for i in 0..<min(datagrams.count, endpoints.count) {
-                let query = datagrams[i]
-                if let answer = self.fakeDNSAnswer(query, state: state) {
-                    state.flow.writeDatagrams([answer], sentBy: [endpoints[i]]) { [weak self] error in
-                        if let error = error {
-                            self?.log("DNS fake answer write error: \(error.localizedDescription)", level: "ERROR")
-                        }
+            self.handleDNSDatagrams(state, datagrams, endpoints)
+            self.readDNSQueries(state)
+        }
+    }
+
+    // One batch of DNS datagrams: answer locally when the name resolves
+    // through a proxy, forward everything else to the server of the flow.
+    private func handleDNSDatagrams(_ state: DNSForwardState, _ datagrams: [Data], _ endpoints: [NWEndpoint]) {
+        for i in 0..<min(datagrams.count, endpoints.count) {
+            let query = datagrams[i]
+            if let answer = fakeDNSAnswer(query, state: state) {
+                state.flow.writeDatagrams([answer], sentBy: [endpoints[i]]) { [weak self] error in
+                    if let error = error {
+                        self?.log("DNS fake answer write error: \(error.localizedDescription)", level: "ERROR")
                     }
-                } else {
-                    state.session.writeDatagram(query) { [weak self] error in
-                        if let error = error {
-                            self?.log("DNS query write error: \(error.localizedDescription)", level: "ERROR")
-                        }
+                }
+            } else {
+                state.session.writeDatagram(query) { [weak self] error in
+                    if let error = error {
+                        self?.log("DNS query write error: \(error.localizedDescription)", level: "ERROR")
                     }
                 }
             }
-            self.readDNSQueries(state)
+        }
+    }
+
+    // macOS 14 (and a wildcard endpoint on 15): a new UDP flow has no
+    // destination. Flows of the system resolver (mDNSResponder) are the ones
+    // that resolve names for getaddrinfo and normal apps. Look at the first
+    // datagram to get its server, then use the same DNS forwarding. Other
+    // flows keep the old path: this does not claim UDP that is not DNS.
+    private func probeSystemResolverUDPFlow(_ flow: NEAppProxyUDPFlow) -> Bool {
+        flow.open(withLocalEndpoint: nil) { [weak self] error in
+            guard let self = self else { return }
+            if error != nil { return }
+            self.readFirstResolverDatagrams(flow)
+        }
+        return true
+    }
+
+    private func readFirstResolverDatagrams(_ flow: NEAppProxyUDPFlow) {
+        flow.readDatagrams { [weak self] datagrams, endpoints, error in
+            guard let self = self else { return }
+            guard error == nil, let datagrams = datagrams, let endpoints = endpoints, !datagrams.isEmpty else {
+                flow.closeReadWithError(nil)
+                flow.closeWriteWithError(nil)
+                return
+            }
+            guard let first = endpoints.first as? NWHostEndpoint,
+                  let port = UInt16(first.port), port != 0 else {
+                flow.closeReadWithError(nil)
+                flow.closeWriteWithError(nil)
+                return
+            }
+            let metaData = flow.metaData
+            let identity = self.getProcessIdentity(from: metaData)
+            self.startDNSForwarding(flow, host: first.hostname, port: port,
+                                    bundleId: metaData.sourceAppSigningIdentifier,
+                                    processName: identity?.name, executablePath: identity?.path,
+                                    initialDatagrams: datagrams, initialEndpoints: endpoints)
         }
     }
 
@@ -1218,6 +1265,15 @@ class AppProxyProvider: NETransparentProxyProvider {
         // See handleDNSFlow.
         if dnsLearningEnabled && port == 53 {
             return handleDNSFlow(flow, host: host, port: port)
+        }
+
+        // macOS 14 does not give the destination with a new UDP flow. The
+        // system resolver (mDNSResponder) is the one that resolves names for
+        // getaddrinfo and normal apps; probe its first datagram to find the
+        // server, then forward the flow as DNS. See probeSystemResolverUDPFlow.
+        if dnsLearningEnabled, host.isEmpty || port == 0,
+           processPath == "com.apple.mDNSResponder" || processName == "mDNSResponder" {
+            return probeSystemResolverUDPFlow(flow)
         }
         
         // rules first: udp BLOCK and DIRECT need no proxy at all. only a rule that

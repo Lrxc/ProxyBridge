@@ -343,14 +343,9 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
     // system DNS Proxy (NEDNSProxyProvider), which looped with VPNs that redirect
     // DNS with packet filter rules. Switch that entry off; only our own entry.
     private func applyDNSProxy() {
-        if #available(macOS 15.0, *) {
-            applyDNSLearning()
-        } else {
-            applySystemDNSProxy()
-        }
+        applyDNSLearning()
     }
 
-    @available(macOS 15.0, *)
     private func applyDNSLearning() {
         let dns = NEDNSProxyManager.shared()
         dns.loadFromPreferences { loadError in
@@ -359,33 +354,6 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
             dns.isEnabled = false
             dns.saveToPreferences { error in
                 if let error = error { CLI.warn("Could not switch the old DNS proxy off: \(error.localizedDescription)") }
-            }
-        }
-    }
-
-    // macOS 14 and older: no UDP flow endpoint API, so keep the release's
-    // system DNS Proxy path.
-    private func applySystemDNSProxy() {
-        let dns = NEDNSProxyManager.shared()
-        let wanted = profile.dnsEnabled
-        dns.loadFromPreferences { loadError in
-            let ours = dns.providerProtocol?.providerBundleIdentifier == CLI.extensionIdentifier
-            if !wanted {
-                guard loadError == nil, ours, dns.isEnabled else { return }
-                dns.isEnabled = false
-                dns.saveToPreferences { error in
-                    if let error = error { CLI.warn("Could not switch the DNS proxy off: \(error.localizedDescription)") }
-                }
-                return
-            }
-            if loadError == nil, dns.isEnabled, ours { return }
-            let proto = NEDNSProxyProviderProtocol()
-            proto.providerBundleIdentifier = CLI.extensionIdentifier
-            dns.providerProtocol = proto
-            dns.localizedDescription = "ProxyBridge DNS"
-            dns.isEnabled = true
-            dns.saveToPreferences { error in
-                if let error = error { CLI.warn("DNS proxy setup failed: \(error.localizedDescription)") }
             }
         }
     }

@@ -636,16 +636,12 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     // system DNS Proxy entry is switched off; only our own entry is ever changed.
     func applyDNSProxy() {
         guard extensionReady else { return }
-        if #available(macOS 15.0, *) {
-            applyDNSLearning()
-        } else {
-            applySystemDNSProxy()
-        }
+        applyDNSLearning()
     }
 
-    // macOS 15 and later: the transparent proxy sees the destination of a new
-    // UDP flow, so it can forward DNS itself. No system DNS Proxy is used.
-    @available(macOS 15.0, *)
+    // The transparent proxy forwards DNS itself and no system DNS Proxy is used.
+    // On macOS 15+ it gets the destination with a new UDP flow; on 14 the
+    // system resolver (mDNSResponder) flow is probed for its first datagram.
     private func applyDNSLearning() {
         let note = isDNSEnabled
             ? "DNS learning is on (through the tunnel)"
@@ -668,53 +664,6 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         }
 
         sendDNSLearningToExtension(isDNSEnabled)
-    }
-
-    // macOS 14 and older: the UDP flow endpoint API that DNS learning needs is
-    // not available (macOS 15+), so keep this release's system DNS Proxy path.
-    private func applySystemDNSProxy() {
-        let enable = isDNSEnabled
-        let manager = NEDNSProxyManager.shared()
-        manager.loadFromPreferences { [weak self] loadError in
-            guard let self = self else { return }
-            let ours = manager.providerProtocol?.providerBundleIdentifier == self.extensionIdentifier
-            if enable {
-                if loadError == nil, ours, manager.isEnabled {
-                    DispatchQueue.main.async { self.addLog("INFO", "DNS proxy enabled") }
-                    return
-                }
-                let proto = NEDNSProxyProviderProtocol()
-                proto.providerBundleIdentifier = self.extensionIdentifier
-                manager.providerProtocol = proto
-                manager.localizedDescription = "ProxyBridge DNS"
-                manager.isEnabled = true
-                manager.saveToPreferences { error in
-                    DispatchQueue.main.async {
-                        if let error = error {
-                            self.addLog("ERROR", "DNS proxy setup failed: \(error.localizedDescription)")
-                        } else {
-                            self.addLog("INFO", "DNS proxy enabled")
-                        }
-                    }
-                }
-            } else {
-                let note = "DNS proxy is off (Enable DNS in the Proxy menu). Host name rules and send hostname do not work."
-                guard loadError == nil, ours, manager.isEnabled else {
-                    DispatchQueue.main.async { self.addLog("INFO", note) }
-                    return
-                }
-                manager.isEnabled = false
-                manager.saveToPreferences { error in
-                    DispatchQueue.main.async {
-                        if let error = error {
-                            self.addLog("ERROR", "Could not switch the DNS proxy off: \(error.localizedDescription)")
-                        } else {
-                            self.addLog("INFO", note)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private func reloadAndStartTunnel(manager: NETransparentProxyManager) {
